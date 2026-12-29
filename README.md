@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 # IICPC Summer Hackathon 2026 Solution
+=======
+# IICPC Summer Hackathon 2026
+>>>>>>> bedc2cc (extracted files)
 ## Distributed Benchmarking & Hosting Platform
 
 A production-grade platform that **containerizes contestant-submitted trading engines**, **stress-tests them with a distributed bot fleet**, and **streams live benchmark results** to a real-time leaderboard.

@@ -1,0 +1,541 @@
+# ═══════════════════════════════════════════════════════════
+# IICPC Benchmarking Platform — Kubernetes Manifests
+# Deploy: kubectl apply -f k8s/
+# ═══════════════════════════════════════════════════════════
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: iicpc
+  labels:
+    app.kubernetes.io/managed-by: iicpc-platform
+
+---
+# ─── CONFIG MAP ───────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iicpc-config
+  namespace: iicpc
+data:
+  KAFKA_BROKERS: "kafka-service:9092"
+  REDIS_URL: "redis://redis-service:6379"
+  DATABASE_URL: "postgresql://iicpc:iicpc_secure_2026@timescaledb-service:5432/benchmarks"
+  SUBMISSION_ENGINE_URL: "http://submission-engine-service:3001"
+  BOT_FLEET_URL: "http://bot-fleet-service:3002"
+  TELEMETRY_URL: "http://telemetry-ingester-service:3003"
+  MAX_BOTS_PER_TEST: "500"
+  BOT_RAMP_UP_SECONDS: "10"
+  SANDBOX_CPU_LIMIT: "2.0"
+  SANDBOX_MEMORY_LIMIT: "512m"
+  STORAGE_PATH: "/submissions"
+
+---
+# ─── SECRETS ──────────────────────────────────────────────
+apiVersion: v1
+kind: Secret
+metadata:
+  name: iicpc-secrets
+  namespace: iicpc
+type: Opaque
+stringData:
+  JWT_SECRET: "iicpc_jwt_secret_2026_CHANGE_IN_PROD"
+  DB_PASSWORD: "iicpc_secure_2026"
+
+---
+# ══════════════════════════════════════════
+# REDIS
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: iicpc
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: redis }
+  template:
+    metadata:
+      labels: { app: redis }
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+          ports:
+            - containerPort: 6379
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits:   { cpu: "500m", memory: "768Mi" }
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  namespace: iicpc
+spec:
+  selector: { app: redis }
+  ports:
+    - port: 6379
+      targetPort: 6379
+
+---
+# ══════════════════════════════════════════
+# ZOOKEEPER
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zookeeper
+  namespace: iicpc
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: zookeeper }
+  template:
+    metadata:
+      labels: { app: zookeeper }
+    spec:
+      containers:
+        - name: zookeeper
+          image: confluentinc/cp-zookeeper:7.6.0
+          env:
+            - { name: ZOOKEEPER_CLIENT_PORT, value: "2181" }
+            - { name: ZOOKEEPER_TICK_TIME,   value: "2000" }
+          ports:
+            - containerPort: 2181
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits:   { cpu: "500m", memory: "512Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zookeeper-service
+  namespace: iicpc
+spec:
+  selector: { app: zookeeper }
+  ports:
+    - port: 2181
+      targetPort: 2181
+
+---
+# ══════════════════════════════════════════
+# KAFKA
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: iicpc
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: kafka }
+  template:
+    metadata:
+      labels: { app: kafka }
+    spec:
+      containers:
+        - name: kafka
+          image: confluentinc/cp-kafka:7.6.0
+          env:
+            - { name: KAFKA_BROKER_ID,                         value: "1" }
+            - { name: KAFKA_ZOOKEEPER_CONNECT,                 value: "zookeeper-service:2181" }
+            - { name: KAFKA_ADVERTISED_LISTENERS,              value: "PLAINTEXT://kafka-service:9092" }
+            - { name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR,  value: "1" }
+            - { name: KAFKA_AUTO_CREATE_TOPICS_ENABLE,         value: "true" }
+            - { name: KAFKA_LOG_RETENTION_HOURS,               value: "24" }
+          ports:
+            - containerPort: 9092
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits:   { cpu: "2",    memory: "2Gi" }
+          volumeMounts:
+            - name: kafka-data
+              mountPath: /var/lib/kafka/data
+      volumes:
+        - name: kafka-data
+          persistentVolumeClaim:
+            claimName: kafka-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-service
+  namespace: iicpc
+spec:
+  selector: { app: kafka }
+  ports:
+    - port: 9092
+      targetPort: 9092
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kafka-pvc
+  namespace: iicpc
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+# ══════════════════════════════════════════
+# TIMESCALEDB
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: timescaledb
+  namespace: iicpc
+spec:
+  serviceName: timescaledb-service
+  replicas: 1
+  selector:
+    matchLabels: { app: timescaledb }
+  template:
+    metadata:
+      labels: { app: timescaledb }
+    spec:
+      containers:
+        - name: timescaledb
+          image: timescale/timescaledb:latest-pg15
+          env:
+            - { name: POSTGRES_USER,     value: "iicpc" }
+            - { name: POSTGRES_DB,       value: "benchmarks" }
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: iicpc-secrets
+                  key: DB_PASSWORD
+          ports:
+            - containerPort: 5432
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits:   { cpu: "2",    memory: "4Gi" }
+          volumeMounts:
+            - name: timescale-data
+              mountPath: /var/lib/postgresql/data
+            - name: init-sql
+              mountPath: /docker-entrypoint-initdb.d
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "iicpc", "-d", "benchmarks"]
+            initialDelaySeconds: 15
+            periodSeconds: 5
+      volumes:
+        - name: init-sql
+          configMap:
+            name: timescale-init-sql
+  volumeClaimTemplates:
+    - metadata:
+        name: timescale-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: timescaledb-service
+  namespace: iicpc
+spec:
+  selector: { app: timescaledb }
+  ports:
+    - port: 5432
+      targetPort: 5432
+
+---
+# ══════════════════════════════════════════
+# SUBMISSION ENGINE
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: submission-engine
+  namespace: iicpc
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: submission-engine }
+  template:
+    metadata:
+      labels: { app: submission-engine }
+    spec:
+      serviceAccountName: sandbox-runner
+      containers:
+        - name: submission-engine
+          image: iicpc/submission-engine:latest
+          ports:
+            - containerPort: 3001
+          envFrom:
+            - configMapRef: { name: iicpc-config }
+          env:
+            - name: PORT
+              value: "3001"
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: iicpc-secrets
+                  key: JWT_SECRET
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits:   { cpu: "1",    memory: "1Gi" }
+          volumeMounts:
+            - name: docker-sock
+              mountPath: /var/run/docker.sock
+            - name: submission-storage
+              mountPath: /submissions
+          readinessProbe:
+            httpGet: { path: /health, port: 3001 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+      volumes:
+        - name: docker-sock
+          hostPath:
+            path: /var/run/docker.sock
+        - name: submission-storage
+          persistentVolumeClaim:
+            claimName: submission-storage-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: submission-engine-service
+  namespace: iicpc
+spec:
+  selector: { app: submission-engine }
+  ports:
+    - port: 3001
+      targetPort: 3001
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: submission-storage-pvc
+  namespace: iicpc
+spec:
+  accessModes: [ReadWriteMany]
+  resources:
+    requests:
+      storage: 50Gi
+---
+# ServiceAccount for Docker socket access
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-runner
+  namespace: iicpc
+
+---
+# ══════════════════════════════════════════
+# BOT FLEET
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot-fleet
+  namespace: iicpc
+spec:
+  replicas: 3          # Scale out for more bot capacity
+  selector:
+    matchLabels: { app: bot-fleet }
+  template:
+    metadata:
+      labels: { app: bot-fleet }
+    spec:
+      containers:
+        - name: bot-fleet
+          image: iicpc/bot-fleet:latest
+          ports:
+            - containerPort: 3002
+          envFrom:
+            - configMapRef: { name: iicpc-config }
+          env:
+            - { name: PORT, value: "3002" }
+          resources:
+            requests: { cpu: "1",    memory: "1Gi" }
+            limits:   { cpu: "4",    memory: "4Gi" }
+          readinessProbe:
+            httpGet: { path: /health, port: 3002 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bot-fleet-service
+  namespace: iicpc
+spec:
+  selector: { app: bot-fleet }
+  ports:
+    - port: 3002
+      targetPort: 3002
+---
+# HPA: scale bot fleet replicas based on CPU
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: bot-fleet-hpa
+  namespace: iicpc
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: bot-fleet
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+---
+# ══════════════════════════════════════════
+# TELEMETRY INGESTER
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetry-ingester
+  namespace: iicpc
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: telemetry-ingester }
+  template:
+    metadata:
+      labels: { app: telemetry-ingester }
+    spec:
+      containers:
+        - name: telemetry-ingester
+          image: iicpc/telemetry-ingester:latest
+          ports:
+            - containerPort: 3003
+          envFrom:
+            - configMapRef: { name: iicpc-config }
+          env:
+            - { name: PORT, value: "3003" }
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits:   { cpu: "2",    memory: "2Gi" }
+          readinessProbe:
+            httpGet: { path: /health, port: 3003 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telemetry-ingester-service
+  namespace: iicpc
+spec:
+  selector: { app: telemetry-ingester }
+  ports:
+    - port: 3003
+      targetPort: 3003
+
+---
+# ══════════════════════════════════════════
+# LEADERBOARD API
+# ══════════════════════════════════════════
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leaderboard-api
+  namespace: iicpc
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: leaderboard-api }
+  template:
+    metadata:
+      labels: { app: leaderboard-api }
+    spec:
+      containers:
+        - name: leaderboard-api
+          image: iicpc/leaderboard-api:latest
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef: { name: iicpc-config }
+          env:
+            - { name: PORT, value: "3000" }
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: iicpc-secrets
+                  key: JWT_SECRET
+          resources:
+            requests: { cpu: "250m", memory: "256Mi" }
+            limits:   { cpu: "1",    memory: "1Gi" }
+          readinessProbe:
+            httpGet: { path: /health, port: 3000 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leaderboard-api-service
+  namespace: iicpc
+spec:
+  selector: { app: leaderboard-api }
+  ports:
+    - port: 3000
+      targetPort: 3000
+
+---
+# ══════════════════════════════════════════
+# INGRESS (nginx)
+# ══════════════════════════════════════════
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: iicpc-ingress
+  namespace: iicpc
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "60m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: iicpc.yourdomain.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: leaderboard-api-service
+                port: { number: 3000 }
+          - path: /ws
+            pathType: Prefix
+            backend:
+              service:
+                name: leaderboard-api-service
+                port: { number: 3000 }
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: leaderboard-api-service
+                port: { number: 3000 }

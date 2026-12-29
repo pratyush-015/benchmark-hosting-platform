@@ -1,0 +1,225 @@
+networks:
+  platform-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  redis-data:
+  timescale-data:
+  redpanda-data:
+  submission-storage:
+  sandbox-tmp:
+
+services:
+  # ─────────────────────────────────────────────
+  # REDIS
+  # ─────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: iicpc-redis
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks:
+      - platform-net
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ─────────────────────────────────────────────
+  # REDPANDA (Kafka-compatible, single container,
+  # no Zookeeper needed — works great on Windows)
+  # ─────────────────────────────────────────────
+  redpanda:
+    image: redpandadata/redpanda:latest
+    container_name: iicpc-redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=512M
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092,OUTSIDE://0.0.0.0:29092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:9092,OUTSIDE://localhost:29092
+      - --pandaproxy-addr=0.0.0.0:8082
+      - --advertise-pandaproxy-addr=localhost:8082
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - platform-net
+    ports:
+      - "29092:29092"
+      - "8082:8082"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true' || rpk cluster info > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 15
+      start_period: 30s
+
+  # ─────────────────────────────────────────────
+  # TIMESCALEDB
+  # ─────────────────────────────────────────────
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    container_name: iicpc-timescaledb
+    environment:
+      POSTGRES_USER: iicpc
+      POSTGRES_PASSWORD: iicpc_secure_2026
+      POSTGRES_DB: benchmarks
+    volumes:
+      - timescale-data:/var/lib/postgresql/data
+      - ./docker/init-timescale.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - platform-net
+    ports:
+      - "5432:5432"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iicpc -d benchmarks"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 40s
+
+  # ─────────────────────────────────────────────
+  # APPLICATION SERVICES
+  # ─────────────────────────────────────────────
+  submission-engine:
+    build:
+      context: ./services/submission-engine
+      dockerfile: Dockerfile
+    container_name: iicpc-submission-engine
+    depends_on:
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      DATABASE_URL: postgresql://iicpc:iicpc_secure_2026@timescaledb:5432/benchmarks
+      DOCKER_SOCKET: /var/run/docker.sock
+      STORAGE_PATH: /submissions
+      MAX_SUBMISSION_SIZE_MB: 50
+      SANDBOX_CPU_LIMIT: "2.0"
+      SANDBOX_MEMORY_LIMIT: 512m
+      PORT: 3001
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - submission-storage:/submissions
+      - sandbox-tmp:/tmp/sandbox
+    networks:
+      - platform-net
+    ports:
+      - "3001:3001"
+    restart: unless-stopped
+
+  bot-fleet:
+    build:
+      context: ./services/bot-fleet
+      dockerfile: Dockerfile
+    container_name: iicpc-bot-fleet
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      MAX_BOTS_PER_TEST: 500
+      BOT_RAMP_UP_SECONDS: 10
+      PORT: 3002
+    networks:
+      - platform-net
+    ports:
+      - "3002:3002"
+    restart: unless-stopped
+
+  telemetry-ingester:
+    build:
+      context: ./services/telemetry-ingester
+      dockerfile: Dockerfile
+    container_name: iicpc-telemetry-ingester
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      DATABASE_URL: postgresql://iicpc:iicpc_secure_2026@timescaledb:5432/benchmarks
+      PORT: 3003
+    networks:
+      - platform-net
+    ports:
+      - "3003:3003"
+    restart: unless-stopped
+
+  leaderboard-api:
+    build:
+      context: ./services/leaderboard-api
+      dockerfile: Dockerfile
+    container_name: iicpc-leaderboard-api
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      DATABASE_URL: postgresql://iicpc:iicpc_secure_2026@timescaledb:5432/benchmarks
+      SUBMISSION_ENGINE_URL: http://submission-engine:3001
+      BOT_FLEET_URL: http://bot-fleet:3002
+      TELEMETRY_URL: http://telemetry-ingester:3003
+      PORT: 3000
+      JWT_SECRET: iicpc_jwt_secret_2026_change_in_prod
+    networks:
+      - platform-net
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────
+  # NGINX
+  # ─────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: iicpc-nginx
+    depends_on:
+      - leaderboard-api
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./frontend/dist:/usr/share/nginx/html:ro
+    networks:
+      - platform-net
+    ports:
+      - "80:80"
+      - "8080:80"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost/index.html || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

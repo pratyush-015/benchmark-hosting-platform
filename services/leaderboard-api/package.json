@@ -1,0 +1,15 @@
+{
+  "name": "iicpc-leaderboard-api",
+  "version": "1.0.0",
+  "description": "IICPC Leaderboard API & WebSocket Gateway",
+  "main": "index.js",
+  "scripts": { "start": "node index.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.2",
+    "kafkajs": "^2.2.4",
+    "pg": "^8.11.3",
+    "redis": "^4.6.13",
+    "ws": "^8.16.0"
+  }
+}
